@@ -94,14 +94,17 @@ from PIL import Image, ImageDraw  # noqa: E402
 
 from cleanup import clean_segments, clean_text  # noqa: E402
 from overlay import Overlay  # noqa: E402
-from vocab import Vocabulary  # noqa: E402
-from learn import extract_pairs  # noqa: E402
+from vocab import Vocabulary, build_prompt  # noqa: E402
+from learn import extract_candidates  # noqa: E402
+from micwatch import GIVE_UP, HEARD, QUIET, RECONNECT, MicWatch  # noqa: E402
 
 DICT_PATH = BASE_DIR / "dictionary.json"
 
 SAMPLE_RATE = 16000
 BLOCK = 1600  # 0.1초 단위로 오디오를 받음
 PREROLL_BLOCKS = 3  # 누르기 직전 0.3초를 녹음 앞에 붙임
+PROMPT_BUDGET = 200  # Whisper 힌트 토큰 상한 (223을 넘으면 faster-whisper가 앞부분을 잘라 버림)
+LISTEN_STATUS = "● 듣는 중"
 
 # 무음/잡음에서 Whisper가 만들어내는 대표적인 환각 문구 (일상 표현은 넣지 않는다)
 HALLUCINATIONS = {
@@ -132,6 +135,8 @@ DEFAULT_CONFIG = {
   "learn_hotkey": "f8",  # 입력창에서 고친 뒤 누르면 바뀐 단어를 단어장에 학습 ("" = 끔)
   "keep_mic_open": True,  # 마이크를 계속 열어 둠 (무선 헤드셋이 미사용으로 절전하는 것 방지)
   "silence_peak": 0.001,  # 녹음 최대 음량이 이보다 작으면 '마이크 입력 없음'으로 판단
+  "mic_stall_seconds": 1.0,  # 녹음 중 오디오 콜백이 이만큼 안 오면(장치 멈춤) 녹음 중에 마이크를 다시 연다
+  "quiet_notice_seconds": 2.0,  # 콜백은 오는데 이만큼 소리가 없으면 안내만 한다 (재연결 안 함)
   "live_preview": True,  # 말하는 동안 화면 하단에 실시간 받아쓰기 표시
   "live_interval": 0.8,  # 실시간 갱신 간격(초)
   "cleanup": True,  # 군말 제거·문장부호 정리
@@ -159,6 +164,37 @@ def clipboard_has_non_text():
 
 def clipboard_seq():
   return user32.GetClipboardSequenceNumber()
+
+
+class GUITHREADINFO(ctypes.Structure):
+  _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND),
+              ("hwndFocus", wintypes.HWND), ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+              ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.c_void_p]
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+
+
+def focused_control(hwnd):
+  """창 안에서 키보드 포커스를 가진 컨트롤(입력란) 핸들. 알 수 없으면 None.
+  (브라우저·일렉트론 앱은 입력란이 달라도 같은 값일 수 있어 내용 비교로 한 번 더 거른다)"""
+  if not hwnd:
+    return None
+  try:
+    info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    tid = user32.GetWindowThreadProcessId(hwnd, None)
+    if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+      return info.hwndFocus or None
+  except Exception:
+    pass
+  return None
+
+
+def utf8_token_bound(text):
+  """Whisper 토크나이저(바이트 단위 BPE)는 토큰마다 최소 1바이트이므로 UTF-8 바이트 수가 토큰 수의 상한."""
+  return len((" " + text).encode("utf-8"))
 
 
 def load_config():
@@ -275,8 +311,12 @@ class Dictation:
 
     # 오디오 콜백과 공유하는 상태 (session 번호로 녹음 구분)
     self.recording = False
+    self.live_status = LISTEN_STATUS  # 미리보기 상태 문구 (마이크 재연결 안내로 바뀔 수 있음)
     self.buffer = []
     self.samples = 0
+    self.watch = None  # 이 녹음의 마이크 감시 상태 (MicWatch)
+    self.preroll_count = 0  # buffer 앞쪽의 사전 녹음 블록 수 (무음 판단에서 뺌)
+    self.rec_started = 0.0  # F9를 누른 시각 (단조 시계)
     self.auto_stop_sent = False
     self.max_samples = int(cfg["max_seconds"] * SAMPLE_RATE)
 
@@ -291,8 +331,11 @@ class Dictation:
     self.pressed = set()
 
     # 교정 학습용: 마지막으로 입력한 문장과 대상 창
-    self.last_output = None  # (text, hwnd, time)
+    self.last_output = None  # (text, hwnd, time, 입력란 핸들)
     self.learning = False
+    self.pending_confirm = None  # 확인 기다리는 학습 후보 ([(wrong, right)], 만료 시각)
+    self.token_counter = None  # 시작 때 검증한 토크나이저 (없으면 UTF-8 바이트 수 상한)
+    self.token_error_logged = False
     self.last_raw = ""
     self.review_id = None
     self.review_lock = threading.Lock()
@@ -354,6 +397,7 @@ class Dictation:
         # 워밍업: 지연 실행되는 추론과 CUDA DLL 오류를 미리 드러냄
         list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language=self.cfg["language"])[0])
         self.model = model
+        self.token_counter = self._make_token_counter(model)
         self.device_label = dev.upper()
         log.info("모델 준비 완료 (%s)", dev)
         self.refresh_ui()
@@ -472,6 +516,9 @@ class Dictation:
       return
     self.buffer.append(chunk)
     self.samples += frames
+    watch = self.watch
+    if watch is not None:
+      watch.on_audio(time.monotonic(), chunk)
     if self.samples >= self.max_samples and not self.auto_stop_sent:
       self.auto_stop_sent = True
       self.events.put(("auto_stop", self.session))
@@ -508,9 +555,13 @@ class Dictation:
     # 버퍼를 먼저 준비한 뒤 recording을 켠다 (콜백이 새 버퍼에만 쓰도록)
     self.buffer = list(self.preroll) if self.cfg["keep_mic_open"] else []
     self.preroll.clear()
+    self.preroll_count = len(self.buffer)  # 사전 녹음은 인식에는 쓰지만 마이크 감시·무음 판단에서는 뺀다
     self.samples = sum(len(c) for c in self.buffer)
     self.auto_stop_sent = False
     self.target_hwnd = foreground_window()
+    self.rec_started = time.monotonic()
+    self.watch = MicWatch(self.rec_started, self.cfg["silence_peak"], self.cfg["mic_stall_seconds"],
+                          self.cfg["quiet_notice_seconds"])
     self.recording = True  # 스트림 확인 전에 켜서 첫 블록 누락 방지
     if not self.ensure_stream():
       self.recording = False
@@ -522,12 +573,73 @@ class Dictation:
                         self.session, "done", self.target_hwnd)
       self.overlay.hide(self.session, 3000)
       return
+    if self.watch.last_audio is None:
+      self.watch.opened(time.monotonic())  # 스트림을 여는 데 걸린 시간은 콜백 끊김으로 세지 않음
     if self.cfg["beep"]:
       beep("start")
     self.refresh_ui()
+    self.live_status = LISTEN_STATUS
     if self.cfg["live_preview"]:
-      self.overlay.show("", "● 듣는 중", self.session, "listen", self.target_hwnd)
+      self.overlay.show("", LISTEN_STATUS, self.session, "listen", self.target_hwnd)
       threading.Thread(target=self.live_loop, args=(self.session, self.buffer), daemon=True).start()
+    threading.Thread(target=self.mic_monitor, args=(self.session, self.watch), daemon=True).start()
+
+  def _stream_ok(self):
+    stream = self.stream
+    try:
+      return stream is not None and bool(stream.active)
+    except Exception:
+      return False
+
+  def mic_monitor(self, session, watch):
+    """녹음이 끝날 때까지 마이크 상태를 본다 (원칙은 micwatch.py 참고).
+
+    - 콜백이 안 옴·스트림 비활성·장치 오류 → 녹음은 끊지 않고 마이크를 다시 연다 (최대 2회, 이후 장치 오류 표시)
+    - 콜백은 오는데 소리만 작음 → 다시 열지 않고 안내만 (생각하다 말하는 경우 첫 음절을 놓치지 않게)
+    """
+    def alive():
+      return self.recording and self.session == session
+
+    while alive():
+      time.sleep(0.1)
+      if not alive():
+        return
+      action, reason = watch.check(time.monotonic(), self._stream_ok())
+      if action == HEARD:
+        self.live_status = LISTEN_STATUS
+        self.overlay.show(None, "● 들려요 — 계속 말씀하세요", session, "listen")
+      elif action == QUIET:
+        log.info("녹음 중 소리 없음 (콜백 정상) — 재연결하지 않고 안내만")
+        self.live_status = "● 듣는 중 · 아직 소리가 안 들려요"
+        self.overlay.show("계속 안 들리면 F9를 뗐다가 다시 눌러 주세요 (마이크를 다시 연결해요)",
+                          self.live_status, session, "listen")
+      elif action == GIVE_UP:
+        log.error("녹음 중 마이크 복구 실패 (%s, %d회 재연결 후)", reason, watch.retries)
+        self.live_status = "⚠ 마이크 장치 오류"
+        self.overlay.show("헤드셋 연결·전원을 확인해 주세요", self.live_status, session, "listen")
+        self.refresh_ui("마이크 장치 오류")
+        return
+      elif action == RECONNECT:
+        log.warning("녹음 중 마이크 이상 (%s, %.1fs 경과) — 마이크 다시 연결 (%d회차)",
+                    reason, time.monotonic() - watch.started, watch.retries + 1)
+        self.live_status = "⚠ 마이크 다시 연결 중 — 잠깐만요"
+        self.overlay.show("마이크 신호가 끊겨 다시 연결하고 있어요", self.live_status, session, "listen")
+        with self.stream_lock:
+          if not alive():
+            return
+          self._close_stream()
+          self.stream = self._open_stream()
+        watch.reconnected(time.monotonic())
+        if not alive():
+          return
+        if self.stream is None:
+          log.error("녹음 중 마이크 재연결 실패")
+          self.live_status = "⚠ 마이크를 열 수 없어요"
+          self.overlay.show("헤드셋이 연결돼 있는지 확인해 주세요", self.live_status, session, "listen")
+          continue  # 다음 확인에서 다시 시도하고, 횟수를 넘기면 장치 오류로 끝냄
+        log.info("마이크 열림 (녹음 중 재연결)")
+        self.live_status = "● 다시 연결됨 — 지금 다시 말해 주세요"
+        self.overlay.show("", self.live_status, session, "listen")
 
   def live_loop(self, session, buffer):
     """녹음 중 주기적으로 최근 오디오를 빠르게 인식해 미리보기 창에 표시.
@@ -565,7 +677,7 @@ class Dictation:
         texts = self._run_model(audio, fast=True)
         preview = self._postprocess(texts, final=False)
         if self.recording and self.session == session:
-          self.overlay.show(preview, "● 듣는 중", session, "listen")
+          self.overlay.show(preview, self.live_status, session, "listen")
           stats["갱신"] += 1
       except Exception:
         # 예외로 이 스레드가 죽으면 그 녹음 동안 미리보기가 멈추므로 기록만 하고 계속
@@ -581,34 +693,59 @@ class Dictation:
       with self.stream_lock:
         self._close_stream()  # 다음 녹음 전에 완전히 닫음
     frames, self.buffer = self.buffer, []
+    post = frames[self.preroll_count:]  # F9 이후 블록 (사전 녹음 제외)
+    held = time.monotonic() - self.rec_started
     if self.cfg["beep"]:
       beep("stop")
 
     duration = sum(len(f) for f in frames) / SAMPLE_RATE
+    post_seconds = sum(len(f) for f in post) / SAMPLE_RATE
+    # 누르고 있던 시간에 비해 오디오가 거의 안 옴 → 짧은 녹음이 아니라 장치(콜백) 문제
+    if held >= self.cfg["mic_stall_seconds"] and post_seconds < held * 0.25:
+      log.warning("마이크 콜백 없음 — %.1fs 누르는 동안 오디오 %.2fs만 들어옴", held, post_seconds)
+      self._report_no_input("⚠ 마이크 신호가 오지 않았어요")
+      return
     if duration < self.cfg["min_seconds"]:
       log.info("녹음이 너무 짧아 무시 (%.2fs)", duration)
       self.overlay.hide(self.session)
       self.refresh_ui()
       return
     audio = np.concatenate(frames)
-    peak = float(np.max(np.abs(audio)))
+    post_peak = max((float(np.max(np.abs(f))) for f in post if len(f)), default=0.0)
     rms = float(np.sqrt(np.mean(audio ** 2)))
-    log.info("입력 레벨: 최대 %.4f, 평균 %.5f (%.1fs)", peak, rms, duration)
-    if peak < self.cfg["silence_peak"]:
-      # 소리가 전혀 안 들어옴: 헤드셋 절전·음소거·연결 끊김
+    log.info("입력 레벨: 최대 %.4f (누른 뒤 %.4f), 평균 %.5f (%.1fs)",
+             float(np.max(np.abs(audio))), post_peak, rms, duration)
+    if post_peak < self.cfg["silence_peak"]:
+      # 누른 뒤로 소리가 전혀 안 들어옴: 헤드셋 절전·음소거·연결 끊김 (누르기 직전 클릭음은 따지지 않음)
       log.warning("마이크 입력 없음 — 헤드셋 절전/음소거/연결 상태 확인 필요")
-      self.overlay.show("헤드셋 음소거나 절전 상태를 확인해 주세요", "⚠ 마이크 입력이 없어요",
-                        self.session, "done")
-      self.overlay.hide(self.session, 3500)
-      with self.stream_lock:
-        self._close_stream()  # 다음 녹음 때 새로 열어 장치를 다시 잡음
-      self.refresh_ui("마이크 입력 없음")
+      self._report_no_input("⚠ 말이 녹음되지 않았어요")
       return
     self.overlay.show(None, "◌ 정리 중", self.session, "process")
     with self.pending_lock:
       self.pending += 1
     self.jobs.put((audio, self.target_hwnd, self.session))
     self.refresh_ui()
+
+  def _report_no_input(self, status):
+    """녹음에 말이 안 들어왔을 때 안내. 상시 마이크 모드에서만 바로 다시 연다 (F9를 뗀 뒤라 말을 놓치지 않음)."""
+    if self.cfg["keep_mic_open"]:
+      # 감시 스레드가 5초 뒤에 열 때까지 기다리지 않고 바로 다시 열어, 다음 누름은 바로 들리게 함
+      with self.stream_lock:
+        self._close_stream()
+        self.stream = self._open_stream()
+      if self.stream is not None:
+        log.info("마이크 열림 (무음 후 바로 재연결)")
+        body = "마이크를 다시 연결했어요. F9를 누르고 한 번 더 말해 주세요"
+      else:
+        body = "헤드셋 전원·음소거·연결 상태를 확인해 주세요"
+    else:
+      # 상시 마이크를 끈 모드: 닫은 채 두고 다음 F9에서 새로 연다
+      body = "다음에 F9를 누르면 마이크를 새로 열어요. 헤드셋 전원·음소거도 확인해 주세요"
+    self.overlay.show(body, status, self.session, "done")
+    self.overlay.hide(self.session, 4500)
+    if self.cfg["beep"]:
+      beep("error")
+    self.refresh_ui("마이크 입력 없음")
 
   # ---------- 인식 & 입력 (인식 스레드) ----------
   def worker(self):
@@ -667,17 +804,46 @@ class Dictation:
       parts.append(t)
     return parts
 
+  def _make_token_counter(self, model):
+    """모델이 쓰는 토크나이저를 시작 때 한 번 검증. 못 쓰면 오류를 한 번만 남기고 None (UTF-8 바이트 상한 사용)."""
+    def count(text):
+      return len(model.hf_tokenizer.encode(" " + text, add_special_tokens=False).ids)
+    try:
+      sample = "가나상점 다라몰 계정 확인해 줘. Claude Code"
+      n = count(sample)
+      if not 0 < n <= utf8_token_bound(sample):
+        raise ValueError(f"토큰 수가 이상함 ({n})")
+      return count
+    except Exception as e:
+      log.error("Whisper 토크나이저를 쓸 수 없어 힌트 길이를 UTF-8 바이트 수로 보수적으로 잽니다: %s", e)
+      self.token_error_logged = True
+      return None
+
+  def _count_tokens(self, text):
+    """힌트 토큰 수. 토크나이저가 없거나 실패하면 절대 모자라지 않는 UTF-8 바이트 수를 쓴다 (글자 수는 과소 추정)."""
+    if self.token_counter is not None:
+      try:
+        return self.token_counter(text)
+      except Exception as e:
+        if not self.token_error_logged:
+          self.token_error_logged = True
+          log.error("토크나이저 오류 — 이후 힌트 길이를 UTF-8 바이트 수로 잽니다: %s", e)
+        self.token_counter = None
+    return utf8_token_bound(text)
+
   def _final_prompt(self):
-    """설정의 힌트 문장 + 단어장 단어 목록."""
-    hint = self.vocab.prompt_hint()
-    if hint:
-      self.prompt_sentences.add(hint)  # 단어 목록이 그대로 새어 나오면 누출 필터가 잡도록
-    prompt = " ".join(p for p in (self.cfg["initial_prompt"], hint) if p)
-    return prompt or None
+    """설정의 힌트 문장 + 단어장 단어 목록 (토큰 예산 안에서, 설정 문장 우선)."""
+    prompt = build_prompt(self.cfg["initial_prompt"], self.vocab.words, self._count_tokens, PROMPT_BUDGET)
+    if prompt:
+      hint = prompt[len((self.cfg["initial_prompt"] or "").strip()):].strip()
+      if hint:
+        self.prompt_sentences.add(hint)  # 단어 목록이 그대로 새어 나오면 누출 필터가 잡도록
+    return prompt
 
   def _postprocess(self, parts, final=True):
     # 단어장 치환은 정돈보다 먼저 (치환된 단어도 띄어쓰기·부호 정리를 받도록)
-    parts = [self.vocab.apply(p) for p in parts]
+    # 구간 경계를 넘는 단어장 규칙(["다라몰", "개정"] → "다라몰 계정")도 적용하고 경계는 보존
+    parts = self.vocab.apply_segments(parts)
     if not self.cfg["cleanup"]:
       return " ".join(parts).strip()
     if final:
@@ -727,7 +893,8 @@ class Dictation:
       keyboard.write(text, delay=0.003)
     else:
       self.paste(text)
-    self.last_output = (text.strip(), hwnd, time.time())
+    self.last_output = (text.strip(), hwnd, time.time(), focused_control(hwnd))
+    self.pending_confirm = None
 
   # ---------- 점검 기록 ----------
   def write_review(self, kind, **fields):
@@ -774,15 +941,37 @@ class Dictation:
         pass
     return field, None
 
+  SKIP_REASONS = {
+    "duplicate": "이미 단어장에 있음",
+    "conflict": "단어장의 정답 단어를 바꾸는 규칙이라 저장 안 함",
+    "held": "보류 칸에 있는 규칙이라 저장 안 함",
+    "suspicious": "어미·내용 수정이라 저장 안 함",
+    "read_error": "단어장을 읽지 못해 저장 못 함",
+    "write_error": "단어장 저장 실패",
+  }
+  CONFIRM_SECONDS = 15
+
   def learn_from_field(self):
     try:
+      # 확인을 기다리던 후보가 있으면 이번 F8은 '저장해 주세요'라는 뜻
+      pending, self.pending_confirm = self.pending_confirm, None
+      same_window = not self.last_output or not self.last_output[1] or foreground_window() == self.last_output[1]
+      if pending and time.time() <= pending[1] and same_window:
+        self._save_learned(pending[0], pending[2], confirmed=True)
+        return
       if not self.last_output or time.time() - self.last_output[2] > 600:
         self._notify("학습할 최근 받아쓰기가 없어요 (10분 이내)")
         return
-      original, hwnd, _ = self.last_output
+      original, hwnd = self.last_output[0], self.last_output[1]
+      focus = self.last_output[3] if len(self.last_output) > 3 else None
       self.wait_keys_released()
       if hwnd and foreground_window() != hwnd:
         self._notify("받아쓴 창에서 F8을 눌러 주세요")
+        return
+      # 같은 창이라도 다른 입력란이면 비교하지 않음 (입력란 핸들을 알 수 있는 앱에서만)
+      now_focus = focused_control(hwnd)
+      if focus and now_focus and now_focus != focus:
+        self._notify("받아쓴 입력란에서 F8을 눌러 주세요")
         return
       field, err = self.read_focused_field()
       if err:
@@ -791,28 +980,59 @@ class Dictation:
       if not field.strip():
         self._notify("입력창이 비어 있어요. 전송하기 전에 F8을 눌러 주세요")
         return
-      pairs = extract_pairs(original, field)
-      added = [(w, r) for w, r in pairs if self.vocab.add(w, r)]
-      # 사용자가 고친 문장은 문장부호 점검의 정답 데이터
-      self.write_review("correction", ref=self.review_id, before=original, corrected=field.strip(),
-                        learned=[list(p) for p in pairs])
+      candidates = extract_candidates(original, field)
       # 같은 내용을 다시 F8 해도 중복 학습하지 않도록 기준 문장 갱신
-      self.last_output = (field.strip(), hwnd, time.time())
-      if added:
-        msg = ", ".join(f"{w} → {r}" for w, r in added)
-        log.info("교정 학습 %d건 추가", len(added))
-        if self.cfg["log_text"]:
-          log.info("교정 학습 내용: %s", msg)
-        self._notify(msg, "📚 단어장에 추가됨", 3500)
-      elif pairs:
-        self._notify("이미 단어장에 있는 교정이에요")
-      else:
-        self._notify("바뀐 단어를 찾지 못했어요")
+      self.last_output = (field.strip(), hwnd, time.time(), focus)
+      ctx = {"before": original, "corrected": field.strip()}
+      sure = [(w, r) for w, r, confirm in candidates if not confirm]
+      unsure = [(w, r) for w, r, confirm in candidates if confirm]
+      if unsure:
+        # 공통 문맥이 없고 발음도 다른 짧은 교정: 다른 입력란의 다른 글일 수 있으니 확인받는다
+        self.pending_confirm = (unsure, time.time() + self.CONFIRM_SECONDS, ctx)
+        pairs = ", ".join(f"{w} → {r}" for w, r in unsure)
+        self._notify(f"{pairs}  — 맞으면 {self.CONFIRM_SECONDS}초 안에 F8을 한 번 더 눌러 주세요",
+                     "📚 이 교정을 저장할까요?", self.CONFIRM_SECONDS * 1000)
+        if sure:
+          self._save_learned(sure, ctx, quiet=True)
+        return
+      self._save_learned(sure, ctx)
     except Exception:
       log.exception("교정 학습 오류")
       self._notify("교정 학습 중 오류가 났어요 (로그 확인)")
     finally:
       self.learning = False
+
+  def _save_learned(self, pairs, ctx, confirmed=False, quiet=False):
+    """후보를 단어장에 저장하고 실제 결과대로 기록·안내한다 (저장 안 된 쌍은 learned에 넣지 않음)."""
+    added, skipped = [], []
+    for w, r in pairs:
+      status = self.vocab.add_rule(w, r)
+      if status == "added":
+        added.append((w, r))
+      else:
+        skipped.append((w, r, status))
+    # 사용자가 고친 문장은 문장부호 점검의 정답 데이터
+    self.write_review("correction", ref=self.review_id, before=ctx["before"], corrected=ctx["corrected"],
+                      learned=[list(p) for p in added],
+                      skipped=[[w, r, st] for w, r, st in skipped], confirmed=confirmed)
+    if added:
+      log.info("교정 학습 %d건 추가%s", len(added), " (사용자 확인)" if confirmed else "")
+    if skipped:
+      log.info("교정 학습 저장 안 함 %d건: %s", len(skipped), ", ".join(st for _, _, st in skipped))
+    if self.cfg["log_text"] and (added or skipped):
+      log.info("교정 학습 내용: 추가 %s / 저장 안 함 %s", added, skipped)
+    if quiet:
+      return
+    if added:
+      msg = ", ".join(f"{w} → {r}" for w, r in added)
+      if skipped:
+        msg += " (그 외 " + ", ".join(f"{w} → {r}: {self.SKIP_REASONS.get(st, st)}" for w, r, st in skipped) + ")"
+      self._notify(msg, "📚 단어장에 추가됨", 3500)
+    elif skipped:
+      msg = ", ".join(f"{w} → {r}: {self.SKIP_REASONS.get(st, st)}" for w, r, st in skipped)
+      self._notify(msg, "📚 단어장에 저장하지 않았어요", 4000)
+    else:
+      self._notify("바뀐 단어를 찾지 못했어요")
 
   def paste(self, text):
     try:
@@ -878,7 +1098,40 @@ class Dictation:
     self.icon.run(setup=setup)
 
 
+_instance_mutex = None
+ERROR_ALREADY_EXISTS = 183
+
+
+def already_running():
+  """중복 실행 확인. 처음 실행이면 False, 이미 실행 중이면 True.
+
+  뮤텍스를 만들지 못하면(핸들 NULL — 권한 등) 다른 인스턴스가 있는지 알 수 없으므로
+  오류 번호를 남기고 RuntimeError를 낸다 (키보드 훅·마이크가 겹쳐 동작하지 않도록 시작 중단).
+  """
+  global _instance_mutex
+  kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+  kernel32.CreateMutexW.restype = wintypes.HANDLE
+  kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+  handle = kernel32.CreateMutexW(None, False, "Local\\sst-dictation-single-instance")
+  err = ctypes.get_last_error()  # 바로 읽어야 다른 호출에 덮이지 않음
+  if not handle:
+    raise RuntimeError(f"중복 실행 확인용 뮤텍스를 만들지 못함 (Windows 오류 {err})")
+  if err == ERROR_ALREADY_EXISTS:
+    kernel32.CloseHandle(handle)  # 기존 인스턴스의 뮤텍스를 붙잡고 있지 않게 닫음
+    return True
+  _instance_mutex = handle  # 프로세스가 끝날 때까지 보관
+  return False
+
+
 def main():
+  try:
+    running = already_running()
+  except Exception as e:
+    log.error("시작 중단: %s", e)
+    return
+  if running:
+    log.info("이미 실행 중이라 새로 띄우지 않음")
+    return
   cfg = load_config()
   log.info("시작 - 설정: %s", {k: v for k, v in cfg.items() if k != "initial_prompt"})
   Dictation(cfg).run()

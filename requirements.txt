@@ -7,3 +7,4 @@ pystray
 pillow
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
+pytest  # 테스트용

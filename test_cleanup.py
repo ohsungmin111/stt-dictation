@@ -1,4 +1,6 @@
-"""정돈 규칙 테스트: python test_cleanup.py"""
+"""정돈 규칙 테스트: python -m pytest test_cleanup.py (또는 python test_cleanup.py)"""
+import pytest
+
 from cleanup import clean_segments, clean_text
 
 CASES = [
@@ -85,21 +87,22 @@ COMMA_CASES = [
   ("첫째, 확인. 둘째, 정리", "첫째 확인. 둘째 정리."),
 ]
 
-fail = 0
-for src, want in COMMA_CASES:
-  got = clean_text(src, comma_mode="reduce")
-  ok = got == want
-  fail += not ok
-  print(("OK  " if ok else "FAIL"), "[쉼표]", repr(src), "→", repr(got), "" if ok else f"(기대: {want!r})")
-for src, want in CASES:
-  got = clean_text(src)
-  ok = got == want
-  fail += not ok
-  print(("OK  " if ok else "FAIL"), repr(src), "→", repr(got), "" if ok else f"(기대: {want!r})")
-for src, want in SEGMENTS:
-  got = clean_segments(src)
-  ok = got == want
-  fail += not ok
-  print(("OK  " if ok else "FAIL"), src, "→", repr(got), "" if ok else f"(기대: {want!r})")
-print("실패:", fail)
-raise SystemExit(1 if fail else 0)
+
+
+@pytest.mark.parametrize("src,want", COMMA_CASES)
+def test_comma_reduce(src, want):
+  assert clean_text(src, comma_mode="reduce") == want
+
+
+@pytest.mark.parametrize("src,want", CASES)
+def test_clean_text(src, want):
+  assert clean_text(src) == want
+
+
+@pytest.mark.parametrize("src,want", SEGMENTS)
+def test_clean_segments(src, want):
+  assert clean_segments(src) == want
+
+
+if __name__ == "__main__":
+  raise SystemExit(pytest.main([__file__, "-q"]))
