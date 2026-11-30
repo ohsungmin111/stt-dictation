@@ -1,0 +1,9 @@
+*.log
+*.jsonl
+.venv/
+__pycache__/
+*.pyc
+config.json
+dictionary.json
+.env
+*.wav
